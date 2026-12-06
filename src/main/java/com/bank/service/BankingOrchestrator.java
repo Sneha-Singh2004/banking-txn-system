@@ -1,6 +1,9 @@
 package com.bank.service;
 
 import com.bank.dto.AccountSummary;
+import com.bank.dto.AuditLogEntry;
+import com.bank.dto.FraudAssessment;
+import com.bank.dto.InterestBatchReport;
 import com.bank.dto.LimitCheckResult;
 import com.bank.dto.OrchestratedTxnResponse;
 import com.bank.dto.ReconciliationReport;
@@ -16,26 +19,33 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.time.YearMonth;
 import java.util.List;
 
 public class BankingOrchestrator {
 
     private final AccountService accountService;
     private final TransactionLimitService limitService;
+    private final FraudDetectionService fraudService;
     private final BankingService bankingService;
     private final ReversalService reversalService;
     private final ReportingService reportingService;
     private final ExportService exportService;
     private final ReconciliationService reconciliationService;
+    private final InterestAccrualService interestService;
+    private final SecurityAuditService securityAuditService;
 
     public BankingOrchestrator() {
         this.accountService = new AccountService();
         this.limitService = new TransactionLimitService();
+        this.fraudService = new FraudDetectionService();
         this.bankingService = new BankingService();
         this.reversalService = new ReversalService();
         this.reportingService = new ReportingService();
         this.exportService = new ExportService(this.reportingService);
         this.reconciliationService = new ReconciliationService();
+        this.interestService = new InterestAccrualService();
+        this.securityAuditService = new SecurityAuditService();
     }
 
     public BankingOrchestrator(AccountService accountService,
@@ -47,11 +57,14 @@ public class BankingOrchestrator {
                                ReconciliationService reconciliationService) {
         this.accountService = accountService;
         this.limitService = limitService;
+        this.fraudService = new FraudDetectionService();
         this.bankingService = bankingService;
         this.reversalService = reversalService;
         this.reportingService = reportingService;
         this.exportService = exportService;
         this.reconciliationService = reconciliationService;
+        this.interestService = new InterestAccrualService();
+        this.securityAuditService = new SecurityAuditService();
     }
 
     public AccountSummary openCustomerAccount(String accountId, String fullName, String email,
@@ -87,6 +100,24 @@ public class BankingOrchestrator {
                 );
             }
             remainingAfter = limitCheck.dailyRemaining();
+
+            FraudAssessment fraudCheck = fraudService.evaluateTransactionRisk(
+                    request.getTransactionId(),
+                    request.getSourceAccount(),
+                    request.getAmount(),
+                    request.getChannel()
+            );
+
+            if (fraudCheck.flagged()) {
+                return new OrchestratedTxnResponse(
+                        request.getTransactionId(),
+                        TransactionStatus.REJECTED,
+                        false,
+                        remainingAfter,
+                        "Blocked by fraud guardrail (" + fraudCheck.riskLevel() + ", score="
+                                + fraudCheck.riskScore() + "): " + String.join("; ", fraudCheck.triggeredRules())
+                );
+            }
         }
 
         TransactionResult result = bankingService.processTransaction(request);
@@ -117,5 +148,13 @@ public class BankingOrchestrator {
 
     public ReconciliationReport runEndOfDayAudit() throws SQLException {
         return reconciliationService.runEndOfDayAudit();
+    }
+
+    public InterestBatchReport runMonthlyInterestBatch(YearMonth cycle, BigDecimal annualRate) throws SQLException {
+        return interestService.applyMonthlyInterest(cycle, annualRate);
+    }
+
+    public List<AuditLogEntry> getRecentFraudAlerts(int limit) throws SQLException {
+        return securityAuditService.getRecentFraudAlerts(limit);
     }
 }
